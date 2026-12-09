@@ -1,0 +1,692 @@
+loadstring([[
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+local HS = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+
+-- ============================================================
+-- VARIABLES PRINCIPALES
+-- ============================================================
+local Steal = {
+    AutoStealEnabled = false,
+    StealRadius = 61,
+    StealDuration = 1.3,
+    StealDelay = 0.25,
+    Mode = "V1",
+    TriggerRadius = 14,
+    Data = {}
+}
+
+local isStealing = false
+local autoGrabSetDelayRadius = 9
+local autoGrabStopTime = 0.96
+local autoGrabStopEnabled = true
+
+local Conns = { autoSteal = nil }
+
+local progressFill = nil
+local progressPct = nil
+local progressRadLbl = nil
+local cardFrame = nil
+
+local CONFIG_FILE = "dread_autosteal_config.json"
+local savedFramePos = nil
+
+local function saveConfig()
+    pcall(function()
+        if not writefile then return end
+        local data = {
+            mode = Steal.Mode,
+            autoSteal = Steal.AutoStealEnabled == true,
+            stealRadius = Steal.StealRadius,
+            stealDuration = Steal.StealDuration,
+            triggerRadius = Steal.TriggerRadius,
+            delayRadius = autoGrabSetDelayRadius,
+            stopTime = autoGrabStopTime,
+            stopEnabled = autoGrabStopEnabled == true,
+        }
+        if savedFramePos then
+            data.pos = savedFramePos
+        elseif cardFrame then
+            data.pos = {
+                xs = cardFrame.Position.X.Scale,
+                xo = cardFrame.Position.X.Offset,
+                ys = cardFrame.Position.Y.Scale,
+                yo = cardFrame.Position.Y.Offset,
+            }
+        end
+        writefile(CONFIG_FILE, HS:JSONEncode(data))
+    end)
+end
+
+local function loadConfig()
+    pcall(function()
+        if not (isfile and readfile) then return end
+        if not isfile(CONFIG_FILE) then return end
+        local raw = readfile(CONFIG_FILE)
+        if type(raw) ~= "string" or raw == "" then return end
+        local data = HS:JSONDecode(raw)
+        if type(data) ~= "table" then return end
+        if data.mode == "V1" or data.mode == "V2" then Steal.Mode = data.mode end
+        if type(data.stealRadius) == "number" then Steal.StealRadius = data.stealRadius end
+        if type(data.stealDuration) == "number" then Steal.StealDuration = data.stealDuration end
+        if type(data.triggerRadius) == "number" then Steal.TriggerRadius = data.triggerRadius end
+        if type(data.delayRadius) == "number" then autoGrabSetDelayRadius = data.delayRadius end
+        if type(data.stopTime) == "number" then autoGrabStopTime = data.stopTime end
+        if data.stopEnabled ~= nil then autoGrabStopEnabled = data.stopEnabled == true end
+        if data.autoSteal == true then Steal.AutoStealEnabled = true end
+        if type(data.pos) == "table" and data.pos.xs ~= nil then
+            savedFramePos = data.pos
+        end
+    end)
+end
+
+-- ============================================================
+-- FUNCIONES UTILITY
+-- ============================================================
+local function isMyPlotByName(plotName)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return false end
+    local plot = plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yb = sign:FindFirstChild("YourBase")
+        if yb and yb:IsA("BillboardGui") then
+            return yb.Enabled == true
+        end
+    end
+    return false
+end
+
+local function findNearestPrompt()
+    local char = LP.Character
+    if not char then return nil, nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil, nil end
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return nil, nil end
+
+    local nearestPrompt, nearestDist, nearestName = nil, math.huge, nil
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        if isMyPlotByName(plot.Name) then continue end
+        local pods = plot:FindFirstChild("AnimalPodiums")
+        if not pods then continue end
+        for _, pod in ipairs(pods:GetChildren()) do
+            pcall(function()
+                local base = pod:FindFirstChild("Base")
+                local spawn = base and base:FindFirstChild("Spawn")
+                if spawn then
+                    local dist = (spawn.Position - root.Position).Magnitude
+                    local maxDetectDist = (Steal.Mode == "V2") and Steal.TriggerRadius or Steal.StealRadius
+                    if dist < nearestDist and dist <= maxDetectDist then
+                        local att = spawn:FindFirstChild("PromptAttachment")
+                        if att then
+                            for _, child in ipairs(att:GetChildren()) do
+                                if child:IsA("ProximityPrompt") and child.ActionText and child.ActionText:find("Steal") then
+                                    nearestPrompt = child
+                                    nearestDist = dist
+                                    nearestName = pod.Name
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+    end
+
+    return nearestPrompt, nearestName
+end
+
+-- ============================================================
+-- EXECUTE STEAL
+-- ============================================================
+local function executeSteal(prompt, podName)
+    if isStealing then return end
+
+    if not Steal.Data[prompt] then
+        Steal.Data[prompt] = { hold = {}, trigger = {}, ready = true }
+        pcall(function()
+            if getconnections then
+                for _, c in ipairs(getconnections(prompt.PromptButtonHoldBegan)) do
+                    if c.Function then table.insert(Steal.Data[prompt].hold, c.Function) end
+                end
+                for _, c in ipairs(getconnections(prompt.Triggered)) do
+                    if c.Function then table.insert(Steal.Data[prompt].trigger, c.Function) end
+                end
+            end
+        end)
+    end
+
+    local data = Steal.Data[prompt]
+    if not data.ready then return end
+    data.ready = false
+    isStealing = true
+
+    if progressFill then progressFill.Size = UDim2.new(0, 0, 1, 0) end
+    if progressPct then progressPct.Text = "0%" end
+
+    task.spawn(function()
+        for _, f in ipairs(data.hold) do task.spawn(f) end
+
+        local startTime = tick()
+        local duration = Steal.StealDuration
+        local promptFired = false
+
+        if autoGrabStopEnabled then
+            while isStealing and Steal.AutoStealEnabled do
+                local elapsed = tick() - startTime
+                if elapsed >= autoGrabStopTime then break end
+                if progressFill then
+                    progressFill.Size = UDim2.new(math.clamp(elapsed / duration, 0, 1), 0, 1, 0)
+                end
+                if progressPct then
+                    progressPct.Text = math.floor(math.clamp(elapsed / duration, 0, 1) * 100) .. "%"
+                end
+                if not prompt.Parent or not prompt.Parent.Parent then break end
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp and (hrp.Position - prompt.Parent.Parent.Position).Magnitude > Steal.StealRadius then
+                    break
+                end
+                task.wait()
+            end
+
+            local stopProgress = (Steal.Mode == "V2") and 0.80
+                or math.clamp(autoGrabStopTime / duration, 0, 1)
+            if progressFill then progressFill.Size = UDim2.new(stopProgress, 0, 1, 0) end
+            if progressPct then progressPct.Text = math.floor(stopProgress * 100) .. "%" end
+
+            local phase2Timeout = math.max(2.99 - autoGrabStopTime - math.max(duration - autoGrabStopTime, 0), 0.05)
+            local phase2Start = tick()
+
+            while isStealing and Steal.AutoStealEnabled do
+                if tick() - phase2Start >= phase2Timeout then
+                    if progressFill then progressFill.Size = UDim2.new(0, 0, 1, 0) end
+                    if progressPct then progressPct.Text = "0%" end
+                    data.ready = true
+                    isStealing = false
+                    task.wait()
+                    local newPrompt, newName = findNearestPrompt()
+                    if newPrompt then executeSteal(newPrompt, newName) end
+                    return
+                end
+                if not prompt.Parent or not prompt.Parent.Parent then
+                    isStealing = false
+                    if progressFill then progressFill.Size = UDim2.new(0, 0, 1, 0) end
+                    if progressPct then progressPct.Text = "0%" end
+                    data.ready = true
+                    return
+                end
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local dist = (hrp.Position - prompt.Parent.Parent.Position).Magnitude
+                    if dist <= autoGrabSetDelayRadius then
+                        break
+                    elseif dist > Steal.StealRadius then
+                        isStealing = false
+                        if progressFill then progressFill.Size = UDim2.new(0, 0, 1, 0) end
+                        if progressPct then progressPct.Text = "0%" end
+                        data.ready = true
+                        return
+                    end
+                end
+                task.wait()
+            end
+
+            if isStealing and Steal.AutoStealEnabled then
+                local fillStart = tick()
+                local fillDuration = math.max(duration - autoGrabStopTime, 0.05)
+                while true do
+                    local fp = math.clamp((tick() - fillStart) / fillDuration, 0, 1)
+                    if progressFill then
+                        progressFill.Size = UDim2.new(stopProgress + fp * (1 - stopProgress), 0, 1, 0)
+                    end
+                    if progressPct then
+                        progressPct.Text = math.floor((stopProgress + fp * (1 - stopProgress)) * 100) .. "%"
+                    end
+                    if fp >= 1 and not promptFired then
+                        promptFired = true
+                        pcall(function()
+                            for _, f in ipairs(data.trigger) do task.spawn(f) end
+                            local remote = ReplicatedStorage:FindFirstChild("StealAnimal")
+                            if remote and podName then remote:FireServer(podName) end
+                            if prompt then prompt:Fire() end
+                        end)
+                        break
+                    end
+                    task.wait()
+                end
+            end
+        else
+            while isStealing and Steal.AutoStealEnabled do
+                local elapsed = tick() - startTime
+                local progress = math.clamp(elapsed / duration, 0, 1)
+                if progressFill then progressFill.Size = UDim2.new(progress, 0, 1, 0) end
+                if progressPct then progressPct.Text = math.floor(progress * 100) .. "%" end
+                if not prompt.Parent or not prompt.Parent.Parent then break end
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp and (hrp.Position - prompt.Parent.Parent.Position).Magnitude > Steal.StealRadius then
+                    break
+                end
+                if elapsed >= duration and not promptFired then
+                    promptFired = true
+                    pcall(function()
+                        for _, f in ipairs(data.trigger) do task.spawn(f) end
+                        local remote = ReplicatedStorage:FindFirstChild("StealAnimal")
+                        if remote and podName then remote:FireServer(podName) end
+                        if prompt then prompt:Fire() end
+                    end)
+                    break
+                end
+                task.wait()
+            end
+        end
+
+        if progressFill then progressFill.Size = UDim2.new(0, 0, 1, 0) end
+        if progressPct then progressPct.Text = "0%" end
+        data.ready = true
+        isStealing = false
+    end)
+end
+
+local function startAutoSteal()
+    if Conns.autoSteal then return end
+    Conns.autoSteal = RunService.Heartbeat:Connect(function()
+        if not Steal.AutoStealEnabled or isStealing then return end
+        local p, n = findNearestPrompt()
+        if p then executeSteal(p, n) end
+    end)
+end
+
+local function stopAutoSteal()
+    if Conns.autoSteal then
+        Conns.autoSteal:Disconnect()
+        Conns.autoSteal = nil
+    end
+    isStealing = false
+    if progressFill then
+        TS:Create(progressFill, TweenInfo.new(0.2), { Size = UDim2.new(0, 0, 1, 0) }):Play()
+    end
+    if progressPct then progressPct.Text = "0%" end
+end
+
+
+-- ============================================================
+-- CREAR GUI
+-- ============================================================
+local function make(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+
+local function createGUI()
+    local CoreGui = game:GetService("CoreGui")
+    local oldGui = CoreGui:FindFirstChild("DreadAutoSteal")
+    if oldGui then oldGui:Destroy() end
+
+    local gui = make("ScreenGui", {
+        Name = "DreadAutoSteal",
+        ResetOnSpawn = false,
+        DisplayOrder = 999,
+        IgnoreGuiInset = true,
+    }, CoreGui)
+
+    local C = {
+        bgTop    = Color3.fromRGB(16, 6, 6),
+        bgBottom = Color3.fromRGB(6, 3, 3),
+        edgeA    = Color3.fromRGB(170, 25, 25),
+        edgeB    = Color3.fromRGB(255, 55, 55),
+        offTrack = Color3.fromRGB(32, 14, 14),
+        offKnob  = Color3.fromRGB(95, 45, 45),
+        onTrack  = Color3.fromRGB(185, 30, 30),
+        onKnob   = Color3.fromRGB(255, 245, 245),
+        title    = Color3.fromRGB(255, 245, 245),
+        sub      = Color3.fromRGB(175, 110, 110),
+        barBg    = Color3.fromRGB(22, 10, 10),
+        soft     = Color3.fromRGB(110, 55, 55),
+    }
+
+    local FRAME_W, FRAME_H = 252, 136
+    local frame = make("Frame", {
+        Name = "Card",
+        Size = UDim2.fromOffset(FRAME_W, FRAME_H),
+        Position = UDim2.new(0.5, -FRAME_W / 2, 0.08, 0),
+        BackgroundColor3 = C.bgBottom,
+        BorderSizePixel = 0,
+        Active = true,
+        ClipsDescendants = true,
+        ZIndex = 10,
+    }, gui)
+    make("UICorner", { CornerRadius = UDim.new(0, 14) }, frame)
+    cardFrame = frame
+
+    -- Dark vignette so text stays readable
+    local veil = make("Frame", {
+        Name = "Veil",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Color3.fromRGB(6, 2, 2),
+        BackgroundTransparency = 0.42,
+        BorderSizePixel = 0,
+        ZIndex = 11,
+    }, frame)
+    make("UICorner", { CornerRadius = UDim.new(0, 14) }, veil)
+
+    local stroke = make("UIStroke", {
+        Color = Color3.new(1, 1, 1),
+        Thickness = 1.25,
+        Transparency = 0.5,
+    }, frame)
+    make("UIGradient", {
+        Color = ColorSequence.new(C.edgeA, C.edgeB),
+        Rotation = 20,
+    }, stroke)
+
+    local header = make("Frame", {
+        Name = "Header",
+        Size = UDim2.new(1, 0, 0, 42),
+        BackgroundTransparency = 1,
+        Active = true,
+        ZIndex = 12,
+    }, frame)
+
+    make("TextLabel", {
+        Name = "Title",
+        Position = UDim2.fromOffset(16, 7),
+        Size = UDim2.fromOffset(150, 18),
+        BackgroundTransparency = 1,
+        Text = "/dread",
+        Font = Enum.Font.GothamBold,
+        TextSize = 15,
+        TextColor3 = C.title,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, header)
+
+    make("TextLabel", {
+        Name = "Credit",
+        Position = UDim2.fromOffset(16, 24),
+        Size = UDim2.fromOffset(150, 12),
+        BackgroundTransparency = 1,
+        Text = "auto steal",
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, header)
+
+    -- subtle header divider
+    local div = make("Frame", {
+        Name = "Divider",
+        Position = UDim2.fromOffset(16, 40),
+        Size = UDim2.new(1, -32, 0, 1),
+        BackgroundColor3 = C.edgeA,
+        BackgroundTransparency = 0.75,
+        BorderSizePixel = 0,
+        ZIndex = 13,
+    }, frame)
+
+    local track = make("Frame", {
+        Name = "Track",
+        Size = UDim2.fromOffset(46, 24),
+        Position = UDim2.new(1, -62, 0, 9),
+        BackgroundColor3 = C.offTrack,
+        BorderSizePixel = 0,
+        ZIndex = 13,
+    }, header)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+    make("UIStroke", { Color = C.edgeA, Thickness = 1, Transparency = 0.75 }, track)
+
+    local knob = make("Frame", {
+        Name = "Knob",
+        Size = UDim2.fromOffset(18, 18),
+        Position = UDim2.fromOffset(3, 3),
+        BackgroundColor3 = C.offKnob,
+        BorderSizePixel = 0,
+        ZIndex = 14,
+    }, track)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+
+    local switchBtn = make("TextButton", {
+        Name = "Switch",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Text = "",
+        ZIndex = 15,
+    }, track)
+
+    progressRadLbl = make("TextLabel", {
+        Name = "Radius",
+        Position = UDim2.fromOffset(16, 48),
+        Size = UDim2.fromOffset(120, 12),
+        BackgroundTransparency = 1,
+        Text = "radius  " .. tostring(Steal.StealRadius),
+        Font = Enum.Font.GothamMedium,
+        TextSize = 10,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, frame)
+
+    progressPct = make("TextLabel", {
+        Name = "Percent",
+        Position = UDim2.new(1, -66, 0, 48),
+        Size = UDim2.fromOffset(50, 12),
+        BackgroundTransparency = 1,
+        Text = "0%",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 13,
+    }, frame)
+
+    local modeBtn = make("TextButton", {
+        Name = "Mode",
+        Position = UDim2.fromOffset(16, 64),
+        Size = UDim2.fromOffset(40, 22),
+        BackgroundColor3 = C.offTrack,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "V1",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = C.sub,
+        ZIndex = 13,
+    }, frame)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, modeBtn)
+    local modeStroke = make("UIStroke", { Color = C.offKnob, Thickness = 1, Transparency = 0.4 }, modeBtn)
+
+    local function refreshModeBtn()
+        modeBtn.Text = Steal.Mode
+        local on = Steal.Mode == "V2"
+        modeBtn.BackgroundColor3 = on and C.onTrack or C.offTrack
+        modeBtn.TextColor3 = on and C.title or C.sub
+        modeStroke.Color = on and C.edgeB or C.offKnob
+    end
+
+    modeBtn.MouseButton1Click:Connect(function()
+        Steal.Mode = (Steal.Mode == "V2") and "V1" or "V2"
+        refreshModeBtn()
+        saveConfig()
+    end)
+    refreshModeBtn()
+
+    local barTrack = make("Frame", {
+        Name = "BarTrack",
+        Position = UDim2.fromOffset(16, 94),
+        Size = UDim2.new(1, -32, 0, 6),
+        BackgroundColor3 = C.barBg,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, frame)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, barTrack)
+
+    progressFill = make("Frame", {
+        Name = "Fill",
+        Size = UDim2.new(0, 0, 1, 0),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+        ZIndex = 13,
+    }, barTrack)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, progressFill)
+    make("UIGradient", {
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(140, 15, 15)),
+            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(210, 35, 35)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 90, 90)),
+        }),
+        Rotation = 0,
+    }, progressFill)
+
+    local fpsLbl = make("TextLabel", {
+        Name = "Fps",
+        Position = UDim2.fromOffset(16, 108),
+        Size = UDim2.fromOffset(100, 12),
+        BackgroundTransparency = 1,
+        Text = "FPS --",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 10,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, frame)
+
+    local msLbl = make("TextLabel", {
+        Name = "Ms",
+        Position = UDim2.new(1, -66, 0, 108),
+        Size = UDim2.fromOffset(50, 12),
+        BackgroundTransparency = 1,
+        Text = "-- ms",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 10,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 13,
+    }, frame)
+
+
+    local fpsSmoothed = 60
+    local fpsConn = RunService.RenderStepped:Connect(function(dt)
+        if dt <= 0 then return end
+        fpsSmoothed = fpsSmoothed + (1 / dt - fpsSmoothed) * 0.1
+        fpsLbl.Text = "FPS " .. tostring(math.floor(fpsSmoothed + 0.5))
+    end)
+
+    local function getClientPing()
+        local StatsService = game:GetService("Stats")
+        local ok, v = pcall(function() return StatsService.PerformanceStats.Ping:GetValue() end)
+        if ok and type(v) == "number" and v > 0 then return v end
+        ok, v = pcall(function() return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        if ok and type(v) == "number" and v > 0 then return v end
+        ok, v = pcall(function() return LP:GetNetworkPing() * 1000 end)
+        if ok and type(v) == "number" and v > 0 then return v end
+        return nil
+    end
+
+    task.spawn(function()
+        while gui.Parent do
+            local ping = getClientPing()
+            msLbl.Text = ping and string.format("%d ms", math.floor(ping + 0.5)) or "-- ms"
+            task.wait(0.5)
+        end
+    end)
+
+    local function applyState(on, animate)
+        local info = TweenInfo.new(animate and 0.18 or 0, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        TS:Create(track, info, { BackgroundColor3 = on and C.onTrack or C.offTrack }):Play()
+        TS:Create(knob, info, {
+            Position = on and UDim2.fromOffset(25, 3) or UDim2.fromOffset(3, 3),  -- track 46px
+            BackgroundColor3 = on and C.onKnob or C.offKnob,
+        }):Play()
+        TS:Create(stroke, info, { Transparency = on and 0 or 0.45 }):Play()
+        TS:Create(progressPct, info, { TextColor3 = on and C.title or C.sub }):Play()
+    end
+
+    switchBtn.MouseButton1Click:Connect(function()
+        Steal.AutoStealEnabled = not Steal.AutoStealEnabled
+        applyState(Steal.AutoStealEnabled, true)
+        if Steal.AutoStealEnabled then
+            startAutoSteal()
+        else
+            stopAutoSteal()
+        end
+        saveConfig()
+    end)
+
+    local dragging, dragStart, startPos = false, nil, nil
+    header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    savedFramePos = {
+                        xs = frame.Position.X.Scale,
+                        xo = frame.Position.X.Offset,
+                        ys = frame.Position.Y.Scale,
+                        yo = frame.Position.Y.Offset,
+                    }
+                    saveConfig()
+                end
+            end)
+        end
+    end)
+
+    local moveConn = UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+
+    gui.Destroying:Connect(function()
+        moveConn:Disconnect()
+        fpsConn:Disconnect()
+    end)
+
+    -- restore saved position
+    if savedFramePos then
+        pcall(function()
+            frame.Position = UDim2.new(
+                savedFramePos.xs or 0.5,
+                savedFramePos.xo or -FRAME_W / 2,
+                savedFramePos.ys or 0.08,
+                savedFramePos.yo or 0
+            )
+        end)
+    end
+
+    if Steal.AutoStealEnabled then
+        applyState(true, false)
+        startAutoSteal()
+    else
+        applyState(false, false)
+    end
+end
+
+loadConfig()
+createGUI()
+print("[/dread] auto steal loaded")
+
+]])()
